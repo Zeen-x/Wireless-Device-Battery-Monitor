@@ -23,6 +23,7 @@ pub enum DeviceKind {
     Cpu,
     Gpu,
     Memory,
+    Network,
 }
 
 impl DeviceKind {
@@ -38,6 +39,7 @@ impl DeviceKind {
             DeviceKind::Microphone => '\u{E720}',
             DeviceKind::Other => '\u{E83F}',
             // Not used: device_icon draws these kinds' names as text instead.
+            DeviceKind::Network => '\u{E701}',
             DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory => '\u{E83F}',
         }
     }
@@ -60,6 +62,7 @@ impl DeviceKind {
             DeviceKind::Cpu => n_("CPU"),
             DeviceKind::Gpu => n_("GPU"),
             DeviceKind::Memory => n_("RAM"),
+            DeviceKind::Network => n_("Network speed"),
             DeviceKind::Other => n_("Device"),
         }
     }
@@ -235,7 +238,7 @@ impl DeviceStatus {
     /// A system sensor of sysmon.rs (CPU, GPU, RAM): its percent is the load, not a battery
     /// level, so it takes no battery history, warnings or figures.
     pub fn is_system(&self) -> bool {
-        matches!(self.kind, DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory)
+        matches!(self.kind, DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory | DeviceKind::Network)
     }
 
     /// Level text: "32%", a coarse level ("Low"), or "?".

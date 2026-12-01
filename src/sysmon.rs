@@ -111,13 +111,13 @@ fn read_loop(target: WindowTarget, msg: u32) {
             network = NetworkSampler::default();
             None
         };
-        target.post(msg, Readings { sensors, speed });
+        target.post(msg, Readings { sensors, network: (flags & NETWORK != 0).then(|| (Instant::now(), speed)) });
     }
 }
 
 pub struct Readings {
     pub sensors: Vec<Sensor>,
-    pub speed: Option<NetworkRate>,
+    pub network: Option<(Instant, Option<NetworkRate>)>,
 }
 
 fn system_sensors(cpu_prev: &mut Option<(u64, u64)>, gpu: &mut Gpu) -> Vec<Sensor> {

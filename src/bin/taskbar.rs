@@ -5,6 +5,9 @@
 //! taskbar, unknown Explorer layout) it falls back to one notification-area icon per device.
 #![windows_subsystem = "windows"]
 
+#[path = "taskbar/network_card.rs"]
+mod network_card;
+
 #[path = "taskbar/tray_space.rs"]
 mod tray_space;
 
@@ -12,7 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use batteryhub::alerts::{self, PlaybackError};
 use batteryhub::cardfx::{BlurScratch, CardBg, CardContent, Layer, compose_card};
@@ -318,6 +321,10 @@ const ID_DASHBOARD: usize = 12;
 const ID_COMPACT: usize = 13;
 const ID_SYSTEM_STATS: usize = 14;
 const ID_NETWORK_SPEED: usize = 220;
+const ID_NETWORK_UPLOAD: usize = 221;
+const ID_NETWORK_DOWNLOAD: usize = 222;
+const NETWORK_KEY: &str = "sys:network";
+const NETWORK_WINDOW: Duration = Duration::from_secs(300);
 const UPLOAD_KEY: &str = "sys:upload-speed";
 const DOWNLOAD_KEY: &str = "sys:download-speed";
 const _: () = assert!(ID_INTERVAL_BASE > ID_ON_CHANGE && ID_INTERVAL_BASE + INTERVALS.len() <= ID_MONITOR_ALL, "menu ids overlap");
@@ -691,6 +698,7 @@ struct App {
     sys_enabled: bool,
     network_enabled: bool,
     network_rate: Option<NetworkRate>,
+    network_log: VecDeque<(Instant, Option<NetworkRate>)>,
     /// The latest reading of each sensor (CPU, GPU, RAM), and the loads of the last minutes.
     sensors: Vec<Sensor>,
     sensor_log: HashMap<String, VecDeque<u8>>,
@@ -848,6 +856,10 @@ struct Look {
 const LOOK_VALUES: [&str; 8] = ["WidgetStyle", "CompactWidget", "WidgetBackground", "ConnectionIcons", "ChargingAnimation", "SystemStats", "LevelColors", "NetworkSpeed"];
 
 impl Look {
+    fn network_directions(&self) -> [bool; 2] {
+        [UPLOAD_KEY, DOWNLOAD_KEY].map(|key| self.network && !self.hidden.contains(key) && !self.hidden.contains(NETWORK_KEY))
+    }
+
     fn switches(&self) -> [bool; 8] {
         [self.ring, self.compact, self.background, self.badges, self.charge_anim, self.sensors, self.level_colors, self.network]
     }
@@ -1658,6 +1670,37 @@ fn network_value(value: Option<u64>, font: HFONT, light: bool) -> Mask {
     overlay_mask(&blank, &text, (w - text.w) / 2, 0)
 }
 
+/// One taskbar item and hit area, including the gap between the two directions.
+fn network_group_mask(rate: Option<NetworkRate>, shown: [bool; 2], font: HFONT, light: bool, compact: bool, t: Target) -> Mask {
+    let px = |v: f32| (v * t.s).round() as i32;
+    let mut tiles = Vec::new();
+    for (i, visible) in shown.into_iter().enumerate() {
+        if visible {
+            let icon = network_icon(i == 0, px(18.0));
+            let value = network_value(rate.map(|r| if i == 0 { r.upload } else { r.download }), font, light);
+            let stacked = t.vertical || compact && icon.h + px(4.0) + value.h <= t.extent;
+            let mut tile = if stacked { stack_masks(&icon, &value, px(4.0)) } else { side_by_side(&icon, &value, px(6.0)) };
+            if t.vertical && tile.w > t.extent - 2 {
+                tile = scale_mask(&tile, (t.extent - 2).max(1) as f32 / tile.w as f32);
+            }
+            tiles.push(tile);
+        }
+    }
+    match tiles.as_slice() {
+        [a, b] if t.vertical => stack_masks(a, b, px(12.0)),
+        [a, b] => side_by_side(a, b, px(14.0)),
+        [a] => a.clone(),
+        _ => Mask { w: 1, h: 1, a: vec![0] },
+    }
+}
+
+fn side_by_side(left: &Mask, right: &Mask, gap: i32) -> Mask {
+    let (w, h) = (left.w + gap + right.w, left.h.max(right.h));
+    let blank = Mask { w, h, a: vec![0; (w * h) as usize] };
+    let first = overlay_mask(&blank, left, 0, (h - left.h) / 2);
+    overlay_mask(&first, right, left.w + gap, (h - right.h) / 2)
+}
+
 /// The icon after the level: one grey glyph, no text, no plate or background.
 fn badge_piece(dev: Option<usize>, via: &str, name: &str, vid: Option<u16>, icon_font: HFONT, light: bool, alpha: u32, gap_after: i32) -> Option<Piece> {
     let (glyph, bolt) = connection_badge(via, name, vid)?;
@@ -2301,13 +2344,23 @@ impl App {
     /// The sensors the widget on `bar` shows, in its order.
     fn sensor_list(&self, bar: HWND) -> Vec<DeviceStatus> {
         let look = self.look_for_bar(bar);
-        if !look.sensors {
-            return Vec::new();
+        let mut list: Vec<_> = self.sensors.iter().filter(|s| look.sensors && !look.hidden.contains(&s.status.key)).map(|s| s.status.clone()).collect();
+        if look.network_directions().contains(&true) {
+            list.push(self.network_status());
         }
-        let mut list: Vec<DeviceStatus> = self.sensors.iter().map(|s| s.status.clone()).filter(|s| !look.hidden.contains(&s.key)).collect();
         let order = self.sensor_layout(bar).order;
         list.sort_by_key(|s| order.iter().position(|k| *k == s.key).unwrap_or(usize::MAX));
         list
+    }
+
+    fn network_status(&self) -> DeviceStatus {
+        DeviceStatus {
+            key: NETWORK_KEY.into(),
+            kind: DeviceKind::Network,
+            name: self.names.get(NETWORK_KEY).cloned().unwrap_or_else(|| tr("Network speed")),
+            level_text: self.network_rate.map_or_else(|| "—".into(), |r| format!("↑ {}   ↓ {}", format_rate(r.upload), format_rate(r.download))),
+            ..Default::default()
+        }
     }
 
     /// Device `i` of the widget in `strip` (its hit ranges count that way).
@@ -2318,11 +2371,7 @@ impl App {
     /// Renders the sensors' widgets, each for its own taskbar and in that taskbar's look.
     fn paint_sensors(&mut self) {
         for (bar, strip) in self.sensor_strips.clone() {
-            let mut want: Vec<_> = self.sensor_list(bar).into_iter().map(|d| (d.key.clone(), Some(d))).collect();
-            if self.look_for_bar(bar).network {
-                want.push((UPLOAD_KEY.into(), None));
-                want.push((DOWNLOAD_KEY.into(), None));
-            }
+            let want = self.sensor_list(bar).into_iter().map(|d| (d.key.clone(), Some(d))).collect();
             let key = strip.0 as isize;
             let mut v = self.views.remove(&key).unwrap_or_default();
             let before = v.size;
@@ -2366,15 +2415,16 @@ impl App {
 
     /// Reads the sensors while some widget shows them.
     fn sync_sensor_thread(&mut self) {
-        let (mut system, mut network) = (self.sys_enabled, self.network_enabled);
+        let (mut system, mut network) = (self.sys_enabled, self.main_look().network_directions().contains(&true));
         for (bar, _) in self.mirrors.iter().chain(&self.parked) {
             let look = self.look_for_bar(*bar);
             system |= look.sensors;
-            network |= look.network;
+            network |= look.network_directions().contains(&true);
         }
         batteryhub::sysmon::set_enabled(!self.icons_mode && system, !self.icons_mode && network);
         if !network || self.icons_mode {
             self.network_rate = None;
+            self.network_log.clear();
         }
         if !system || self.icons_mode {
             self.sensors.clear();
@@ -2635,7 +2685,8 @@ impl App {
         out
     }
 
-    fn pieces(&mut self, items: &[Item], s: f32, vertical: bool) -> Vec<Piece> {
+    fn pieces(&mut self, items: &[Item], target: Target, directions: [bool; 2]) -> Vec<Piece> {
+        let Target { s, vertical, .. } = target;
         let px = |v: f32| (v * s).round() as i32;
         let light = self.light;
         // Same colours, fonts and spacing as the original C++ widget.
@@ -2656,15 +2707,7 @@ impl App {
         let mut pieces: Vec<Piece> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let Some(d) = &it.dev else {
-                let network = match it.key.as_str() {
-                    UPLOAD_KEY => Some((true, self.network_rate.map(|r| r.upload))),
-                    DOWNLOAD_KEY => Some((false, self.network_rate.map(|r| r.download))),
-                    _ => None,
-                };
-                if let Some((upload, rate)) = network {
-                    pieces.push(Piece::new(Some(i), network_icon(upload, px(18.0)), fg, 255, px(6.0)));
-                    pieces.push(Piece::new(Some(i), network_value(rate, text, light), fg, 255, 0));
-                } else if it.key == REFRESH_KEY {
+                if it.key == REFRESH_KEY {
                     // Refresh started from the menu: a small refresh glyph until it finishes.
                     pieces.push(Piece::new(Some(i), mask("\u{E72C}", bolt, light), fg, 170, 0));
                 } else {
@@ -2673,6 +2716,13 @@ impl App {
                 }
                 continue;
             };
+            if d.kind == DeviceKind::Network {
+                let m = network_group_mask(self.network_rate, directions, text, light, self.compact, target);
+                let mut piece = Piece::new(Some(i), m, fg, 255, 0);
+                piece.whole = true;
+                pieces.push(piece);
+                continue;
+            }
             // "One percentage": earbuds are drawn as one device at the lower level (#881).
             let kept = self.dev_look(&d.key);
             let lowest = lowest_bud(d).filter(|_| kept.buds == settings::BudsStyle::Lowest);
@@ -2870,25 +2920,21 @@ impl App {
         let drag_here = self.drag.is_some() && strip == self.drag_on;
         let key = strip.0 as isize;
         let own_ring = self.ring;
+        let directions = if items.iter().any(|it| it.key == NETWORK_KEY) { self.look_for_bar(self.bar_of(strip)).network_directions() } else { [false; 2] };
         let known = self.level_frame && self.full_w.contains_key(&key) && self.levels_changing();
         if !own_ring && !t.vertical && self.squeezed.borrow().contains_key(&key) {
             // How wide it would be as chosen (it goes back to that as soon as that fits).
             if !known {
-                let pieces = self.pieces(items, t.s, false);
+                let pieces = self.pieces(items, t, directions);
                 let mut full = View::default();
                 self.render_row(&mut full, &pieces, items, t.extent, t.s, t.shift_y, false, self.row_padding(strip));
                 self.full_w.insert(key, full.size.cx);
             }
             self.ring = true;
         }
-        let mut pieces = self.pieces(items, t.s, t.vertical);
+        let pieces = self.pieces(items, t, directions);
         if t.vertical {
             let w = t.extent.clamp((32.0 * t.s).round() as i32, (160.0 * t.s).round() as i32);
-            for p in &mut pieces {
-                if p.dev.is_some_and(|i| matches!(items[i].key.as_str(), UPLOAD_KEY | DOWNLOAD_KEY)) && p.m.w > w - 2 {
-                    p.m = scale_mask(&p.m, (w - 2) as f32 / p.m.w as f32);
-                }
-            }
             self.render_column(v, &pieces, items, w, t.s, drag_here);
         } else {
             self.render_row(v, &pieces, items, t.extent, t.s, t.shift_y, drag_here, self.row_padding(strip));
@@ -2970,7 +3016,7 @@ impl App {
         let mut ranges: Vec<(i32, i32)> = vec![(0, 0); n];
         // Compact: icons and levels differ in height; every device gets the same two lines.
         let (icon_h, row_h) = compact_lines(&pieces.iter().map(|p| (p.dev, if p.whole { 0 } else { p.m.h })).collect::<Vec<_>>());
-        let has_network = items.iter().any(|it| matches!(it.key.as_str(), UPLOAD_KEY | DOWNLOAD_KEY));
+        let has_network = items.iter().any(|it| it.key == NETWORK_KEY);
         let gap = px(if self.ring { 10.0 } else if has_network { 4.0 } else { 1.0 });
         let stack_h = icon_h + gap + row_h;
         let compact = self.compact && stack_h <= h && pieces.iter().all(|p| p.whole || p.m.h * 2 + px(1.0) <= h);
@@ -3062,7 +3108,7 @@ impl App {
                 }
             }
         }
-        if items.last().is_none_or(|it| !matches!(it.key.as_str(), UPLOAD_KEY | DOWNLOAD_KEY)) && let Some(last) = v.hits.last_mut() {
+        if let Some(last) = v.hits.last_mut() {
             last.1 = w;
         }
         self.charge_light(&mut cv, items, &ranges, &moves, false);
@@ -3244,7 +3290,7 @@ impl App {
         if let Some(first) = hits.first_mut() {
             first.0 = 0;
         }
-        if items.last().is_none_or(|it| !matches!(it.key.as_str(), UPLOAD_KEY | DOWNLOAD_KEY)) && let Some(last) = hits.last_mut() {
+        if let Some(last) = hits.last_mut() {
             last.1 = h;
         }
         let mut cv = Canvas { w, h, px: vec![0x0100_0000; (w * h) as usize] };
@@ -5125,6 +5171,9 @@ impl App {
     /// glide and stretch from one device's card to the next.
     fn render_card(&mut self, d: &DeviceStatus, now: u64, age: Option<&str>) -> (i32, i32, Vec<u32>) {
         self.ensure_fonts();
+        if d.kind == DeviceKind::Network {
+            return self.render_network_card(d);
+        }
         if d.is_system() {
             return self.render_sensor_card(d);
         }
@@ -6961,7 +7010,7 @@ fn first_unasked_pair(keys: &[String], asked: impl Fn(&str, &str) -> bool) -> Op
 impl App {
     /// The sensors' readings arrived (sysmon.rs): their widgets and an open sensor card are
     /// drawn again.
-    fn on_sys_result(&mut self, Readings { sensors: mut fresh, speed }: Readings) {
+    fn on_sys_result(&mut self, Readings { sensors: mut fresh, network }: Readings) {
         let looks_on = self.sys_enabled || self.network_enabled || self.mirrors.iter().chain(&self.parked).any(|m| {
             let look = self.look_for_bar(m.0);
             look.sensors || look.network
@@ -6969,7 +7018,13 @@ impl App {
         if !looks_on {
             return;
         }
-        self.network_rate = speed;
+        if let Some((at, speed)) = network {
+            self.network_rate = speed;
+            while self.network_log.front().is_some_and(|(old, _)| at.saturating_duration_since(*old) > NETWORK_WINDOW) {
+                self.network_log.pop_front();
+            }
+            self.network_log.push_back((at, speed));
+        }
         let first = self.sensors.is_empty() && !fresh.is_empty();
         for s in fresh.iter_mut() {
             if let Some(name) = self.names.get(&s.status.key) {
@@ -7841,12 +7896,13 @@ unsafe fn show_menu(from: Option<HWND>) {
             let bar = a.bar_of(a.menu_on);
             let look = a.look_for_bar(bar);
             let mut devices = a.connected();
-            if look.sensors {
-                let order = a.sensor_layout(bar).order;
-                let mut sensors: Vec<DeviceStatus> = a.sensors.iter().map(|s| s.status.clone()).collect();
-                sensors.sort_by_key(|s| order.iter().position(|k| *k == s.key).unwrap_or(usize::MAX));
-                devices.extend(sensors);
+            let order = a.sensor_layout(bar).order;
+            let mut sensors: Vec<_> = a.sensors.iter().filter(|_| look.sensors).map(|s| s.status.clone()).collect();
+            if look.network {
+                sensors.push(a.network_status());
             }
+            sensors.sort_by_key(|s| order.iter().position(|k| *k == s.key).unwrap_or(usize::MAX));
+            devices.extend(sensors);
             (a.main, devices, renamed, look.hidden, a.vertical)
         })
         .unwrap_or_default();
@@ -7958,7 +8014,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                 let sys = look.sensors;
                 let _ = AppendMenuW(widget, MF_STRING | check(sys), ID_SYSTEM_STATS, &windows::core::HSTRING::from(tr("Show CPU, GPU and RAM")));
                 icons.set(widget, ID_SYSTEM_STATS as u32, false, ui::glyph::CHIP);
-                let _ = AppendMenuW(widget, MF_STRING | check(look.network), ID_NETWORK_SPEED, &windows::core::HSTRING::from(tr("Show upload and download speed")));
+                let _ = AppendMenuW(widget, MF_STRING | check(look.network && !look.hidden.contains(NETWORK_KEY)), ID_NETWORK_SPEED, &windows::core::HSTRING::from(tr("Show upload and download speed")));
                 icons.set(widget, ID_NETWORK_SPEED as u32, false, ui::glyph::WIFI);
                 if let Ok(sub) = CreatePopupMenu() {
                     let mut checked = ID_POSITION_CUSTOM;
@@ -8076,6 +8132,20 @@ unsafe fn show_menu(from: Option<HWND>) {
             // Settings: reading, language, autostart and updates.
             if let Ok(settings_menu) = CreatePopupMenu() {
                 ui::MenuIcons::check_or_icon(settings_menu);
+                if let Ok(net) = CreatePopupMenu() {
+                    ui::MenuIcons::check_or_icon(net);
+                    for (id, label, active) in [
+                        (ID_NETWORK_SPEED, tr("Show upload and download speed"), look.network && !look.hidden.contains(NETWORK_KEY)),
+                        (ID_NETWORK_UPLOAD, tr("Upload"), !look.hidden.contains(UPLOAD_KEY)),
+                        (ID_NETWORK_DOWNLOAD, tr("Download"), !look.hidden.contains(DOWNLOAD_KEY)),
+                    ] {
+                        let _ = AppendMenuW(net, MF_STRING | check(active), id, &windows::core::HSTRING::from(label));
+                    }
+                    let pos = GetMenuItemCount(Some(settings_menu));
+                    let _ = AppendMenuW(settings_menu, MF_STRING | MF_POPUP, net.0 as usize, &windows::core::HSTRING::from(tr("Network speed")));
+                    icons.set(settings_menu, pos as u32, true, ui::glyph::WIFI);
+                    let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+                }
                 // How often the battery levels are read, and whether a device change triggers a read.
                 if let Ok(sub) = CreatePopupMenu() {
                     let current = refresh_minutes();
@@ -8361,7 +8431,16 @@ unsafe fn show_menu(from: Option<HWND>) {
                     with_app(|a| a.set_look(target, None, |l| l.background = !l.background));
                 }
                 ID_NETWORK_SPEED => {
-                    with_app(|a| a.set_look(target, None, |l| l.network = !l.network));
+                    with_app(|a| a.set_look(target, Some(NETWORK_KEY), |l| {
+                        l.network = !l.network || l.hidden.contains(NETWORK_KEY);
+                        l.hidden.remove(NETWORK_KEY);
+                    }));
+                }
+                ID_NETWORK_UPLOAD | ID_NETWORK_DOWNLOAD => {
+                    let key = if cmd.0 as usize == ID_NETWORK_UPLOAD { UPLOAD_KEY } else { DOWNLOAD_KEY };
+                    with_app(|a| a.set_look(target, Some(key), |l| {
+                        if !l.hidden.remove(key) { l.hidden.insert(key.into()); }
+                    }));
                 }
                 ID_SYSTEM_STATS => {
                     with_app(|a| a.set_look(target, None, |l| l.sensors = !l.sensors));
@@ -10332,30 +10411,27 @@ mod tests {
     /// The strip's pieces for one device at 100 % scale.
     fn pieces_of(app: &mut App, d: DeviceStatus) -> Vec<Piece> {
         let item = Item { key: d.key.clone(), dev: Some(d), vis: Some(0), f: 1.0, p: 1.0 };
-        app.pieces(&[item], 1.0, false)
+        app.pieces(&[item], Target { s: 1.0, vertical: false, extent: 48, shift_y: 0.0 }, [true; 2])
     }
 
     #[test]
     fn network_directions_have_separate_icons_and_rates() {
-        let items = [UPLOAD_KEY, DOWNLOAD_KEY].map(|key| Item { key: key.into(), dev: None, vis: None, f: 1.0, p: 1.0 });
-        let mut app = App { network_rate: Some(NetworkRate { upload: 1200, download: 3_000_000 }), ..Default::default() };
-        let pieces = app.pieces(&items, 1.0, false);
-        assert_eq!(pieces.iter().map(|p| p.dev).collect::<Vec<_>>(), [Some(0), Some(0), Some(1), Some(1)]);
-        let (_, _, text, _) = app.strip_fonts(1.0);
-        for (i, (upload, rate)) in [(true, 1200), (false, 3_000_000)].into_iter().enumerate() {
-            assert_eq!(pieces[2 * i].m.a, network_icon(upload, 18).a);
-            assert_eq!(pieces[2 * i + 1].m.a, network_value(Some(rate), text, app.light).a);
-        }
-        assert_ne!(pieces[0].m.a, pieces[2].m.a);
-        assert_eq!(pieces[1].m.w, pieces[3].m.w);
+        let mut app = App { compact: true, network_rate: Some(NetworkRate { upload: 1200, download: 3_000_000 }), ..Default::default() };
+        let item = Item { key: NETWORK_KEY.into(), dev: Some(app.network_status()), vis: Some(0), f: 1.0, p: 1.0 };
+        let t = Target { s: 1.0, vertical: false, extent: 48, shift_y: 0.0 };
+        let mut tile = |shown| app.pieces(std::slice::from_ref(&item), t, shown).remove(0).m;
+        let (up, down, both) = (tile([true, false]), tile([false, true]), tile([true, true]));
+        assert_ne!(up.a, down.a);
+        assert_eq!(both.a, side_by_side(&up, &down, 14).a);
     }
 
     #[test]
     fn network_labels_keep_their_gap_at_the_taskbar_edges() {
-        let items = [UPLOAD_KEY, DOWNLOAD_KEY].map(|key| Item { key: key.into(), dev: None, vis: None, f: 1.0, p: 1.0 });
         let mut app = App { compact: true, network_rate: Some(NetworkRate { upload: 2345, download: 56000 }), ..Default::default() };
+        let items = [Item { key: NETWORK_KEY.into(), dev: Some(app.network_status()), vis: Some(0), f: 1.0, p: 1.0 }];
         for scale in [1.0f32, 1.25, 1.5, 2.0] {
-            let pieces = app.pieces(&items, scale, false);
+            let t = Target { s: scale, vertical: false, extent: (48.0 * scale) as i32, shift_y: 0.0 };
+            let pieces = app.pieces(&items, t, [true; 2]);
             for offset in [-48.0, 0.0, 48.0] {
                 let mut v = View::default();
                 app.render_row(&mut v, &pieces, &items, (48.0 * scale) as i32, scale, offset, false, 8.0);
