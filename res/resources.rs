@@ -5,6 +5,8 @@
 pub fn embed(res_dir: &std::path::Path, description: &str) {
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let ico = res_dir.join("batteryhub.ico");
+    let icon_license = res_dir.join("network/LICENSE");
+    println!("cargo:rerun-if-changed={}", icon_license.display());
     let manifest = res_dir.join("app.manifest");
     println!("cargo:rerun-if-changed={}", ico.display());
     println!("cargo:rerun-if-changed={}", manifest.display());
@@ -20,6 +22,7 @@ pub fn embed(res_dir: &std::path::Path, description: &str) {
     let rc = format!(
         r#"#pragma code_page(65001)
 1 ICON "{ico}"
+BOOTSTRAP_ICONS_LICENSE RCDATA "{icon_license}"
 1 24 "{manifest}"
 1 VERSIONINFO
 FILEVERSION {comma}
@@ -46,6 +49,7 @@ BEGIN
 END
 "#,
         ico = esc(&ico),
+        icon_license = esc(&icon_license),
         manifest = esc(&manifest),
     );
     let rc_path = out.join("batteryhub.rc");

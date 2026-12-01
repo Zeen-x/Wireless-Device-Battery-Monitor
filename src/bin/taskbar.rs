@@ -1619,6 +1619,36 @@ fn overlay_mask(base: &Mask, top: &Mask, x: i32, y: i32) -> Mask {
     Mask { w: base.w, h: base.h, a }
 }
 
+/// Bootstrap Icons cloud-arrow-up/down, rasterised from their 16-unit viewBox at 4.5x.
+fn network_icon(upload: bool, width: i32) -> Mask {
+    let (key, coverage) = if upload {
+        (UPLOAD_KEY, include_bytes!("../../res/network/cloud-up.a8"))
+    } else {
+        (DOWNLOAD_KEY, include_bytes!("../../res/network/cloud-down.a8"))
+    };
+    cached_mask((0, false, format!("{key}/{width}")), || {
+        // The cloud occupies rows 9..59 of the 72x72 alpha image. Trim the outer
+        // canvas so compact layout measures the silhouette, as it does for font icons.
+        let h = (width * 52 + 36) / 72;
+        let mut a = Vec::with_capacity((width * h) as usize);
+        for y in 0..h {
+            let top = 8 + y * 52 / h;
+            let bottom = (8 + (y + 1) * 52 / h).max(top + 1);
+            for x in 0..width {
+                let left = x * 72 / width;
+                let right = ((x + 1) * 72 / width).max(left + 1);
+                let mut sum = 0u32;
+                for row in top..bottom {
+                    let at = (row * 72 + left) as usize;
+                    sum += coverage[at..at + (right - left) as usize].iter().map(|&v| u32::from(v)).sum::<u32>();
+                }
+                a.push((sum / ((right - left) * (bottom - top)) as u32) as u8);
+            }
+        }
+        Mask { w: width, h, a }
+    })
+}
+
 /// Reserve room for the unit so changing speeds do not move the surrounding items.
 fn network_value(value: Option<u64>, font: HFONT, light: bool) -> Mask {
     let label = value.map(format_rate).unwrap_or_else(|| "—".into());
@@ -2627,12 +2657,12 @@ impl App {
         for (i, it) in items.iter().enumerate() {
             let Some(d) = &it.dev else {
                 let network = match it.key.as_str() {
-                    UPLOAD_KEY => Some((ui::glyph::UPLOAD, self.network_rate.map(|r| r.upload))),
-                    DOWNLOAD_KEY => Some((ui::glyph::DOWNLOAD, self.network_rate.map(|r| r.download))),
+                    UPLOAD_KEY => Some((true, self.network_rate.map(|r| r.upload))),
+                    DOWNLOAD_KEY => Some((false, self.network_rate.map(|r| r.download))),
                     _ => None,
                 };
-                if let Some((glyph, rate)) = network {
-                    pieces.push(Piece::new(Some(i), mask(&glyph.to_string(), icons, light), fg, 255, px(4.0)));
+                if let Some((upload, rate)) = network {
+                    pieces.push(Piece::new(Some(i), network_icon(upload, px(18.0)), fg, 255, px(6.0)));
                     pieces.push(Piece::new(Some(i), network_value(rate, text, light), fg, 255, 0));
                 } else if it.key == REFRESH_KEY {
                     // Refresh started from the menu: a small refresh glyph until it finishes.
@@ -2934,12 +2964,19 @@ impl App {
         // Lay out: each item at its full width, taking only its share of it (the ones after it
         // follow at once), so a device appearing makes room before it pops in.
         let n = items.len();
-        let compact = self.compact && pieces.iter().all(|p| p.whole || p.m.h * 2 + px(1.0) <= h);
+
         let mut xs = vec![0i32; pieces.len()];
         let mut ys = vec![None; pieces.len()];
         let mut ranges: Vec<(i32, i32)> = vec![(0, 0); n];
         // Compact: icons and levels differ in height; every device gets the same two lines.
         let (icon_h, row_h) = compact_lines(&pieces.iter().map(|p| (p.dev, if p.whole { 0 } else { p.m.h })).collect::<Vec<_>>());
+        let has_network = items.iter().any(|it| matches!(it.key.as_str(), UPLOAD_KEY | DOWNLOAD_KEY));
+        let gap = px(if self.ring { 10.0 } else if has_network { 4.0 } else { 1.0 });
+        let stack_h = icon_h + gap + row_h;
+        let compact = self.compact && stack_h <= h && pieces.iter().all(|p| p.whole || p.m.h * 2 + px(1.0) <= h);
+        // Move both rows together. Clamping the icon and text separately can push
+        // them into one another when the taskbar height or vertical offset changes.
+        let stack_y = ((h - stack_h) / 2 + px(shift_y)).clamp(0, (h - stack_h).max(0));
         let mut x = pad;
         let mut k = 0;
         for i in 0..n {
@@ -2958,16 +2995,12 @@ impl App {
                 let icon = &pieces[first];
                 let row_start = icon.m.w + icon.gap_after;
                 let row_w = cx - row_start;
-                // Compact layout puts the small pieces under the icon: keep a connection mark
-                // clear of the ring there too.
-                let gap = if self.ring { px(10.0) } else { px(1.0) };
-                let y = (h - icon_h - gap - row_h) / 2;
                 cx = icon.m.w.max(row_w);
                 xs[first] = start + (cx - icon.m.w) / 2;
-                ys[first] = Some(y + (icon_h - icon.m.h) / 2);
+                ys[first] = Some(stack_y + (icon_h - icon.m.h) / 2);
                 for j in first + 1..k {
                     xs[j] += (cx - row_w) / 2 - row_start;
-                    ys[j] = Some(y + icon_h + gap + (row_h - pieces[j].m.h) / 2);
+                    ys[j] = Some(stack_y + icon_h + gap + (row_h - pieces[j].m.h) / 2);
                 }
             }
             ranges[i] = (start, start + cx);
@@ -3005,7 +3038,7 @@ impl App {
                     continue;
                 }
                 let (off, blur, alpha) = p.dev.map(|i| moves[i]).unwrap_or((0, 0, 255));
-                let y0 = (y.unwrap_or((h - p.m.h) / 2) + px(shift_y)).clamp(0, (h - p.m.h).max(0));
+                let y0 = y.unwrap_or_else(|| ((h - p.m.h) / 2 + px(shift_y)).clamp(0, (h - p.m.h).max(0)));
                 if p.glow && p.dev.is_some_and(|i| items[i].p >= 1.0) {
                     let r = px(3.0).max(1);
                     cv.draw(&glow_mask(&p.m, r), x + off - r, y0 - r, p.color, p.alpha * alpha / 255);
@@ -10308,13 +10341,38 @@ mod tests {
         let mut app = App { network_rate: Some(NetworkRate { upload: 1200, download: 3_000_000 }), ..Default::default() };
         let pieces = app.pieces(&items, 1.0, false);
         assert_eq!(pieces.iter().map(|p| p.dev).collect::<Vec<_>>(), [Some(0), Some(0), Some(1), Some(1)]);
-        let (icons, _, text, _) = app.strip_fonts(1.0);
-        for (i, (glyph, rate)) in [(ui::glyph::UPLOAD, 1200), (ui::glyph::DOWNLOAD, 3_000_000)].into_iter().enumerate() {
-            assert_eq!(pieces[2 * i].m.a, mask(&glyph.to_string(), icons, app.light).a);
+        let (_, _, text, _) = app.strip_fonts(1.0);
+        for (i, (upload, rate)) in [(true, 1200), (false, 3_000_000)].into_iter().enumerate() {
+            assert_eq!(pieces[2 * i].m.a, network_icon(upload, 18).a);
             assert_eq!(pieces[2 * i + 1].m.a, network_value(Some(rate), text, app.light).a);
         }
         assert_ne!(pieces[0].m.a, pieces[2].m.a);
         assert_eq!(pieces[1].m.w, pieces[3].m.w);
+    }
+
+    #[test]
+    fn network_labels_keep_their_gap_at_the_taskbar_edges() {
+        let items = [UPLOAD_KEY, DOWNLOAD_KEY].map(|key| Item { key: key.into(), dev: None, vis: None, f: 1.0, p: 1.0 });
+        let mut app = App { compact: true, network_rate: Some(NetworkRate { upload: 2345, download: 56000 }), ..Default::default() };
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let pieces = app.pieces(&items, scale, false);
+            for offset in [-48.0, 0.0, 48.0] {
+                let mut v = View::default();
+                app.render_row(&mut v, &pieces, &items, (48.0 * scale) as i32, scale, offset, false, 8.0);
+                let mut bands: Vec<(usize, usize)> = Vec::new();
+                for (y, row) in v.px.chunks_exact(v.size.cx as usize).enumerate() {
+                    if row.iter().any(|p| p >> 24 > 32) {
+                        if let Some(last) = bands.last_mut() && last.1 + 1 == y {
+                            last.1 = y;
+                        } else {
+                            bands.push((y, y));
+                        }
+                    }
+                }
+                assert_eq!(bands.len(), 2, "scale={scale}, offset={offset}: {bands:?}");
+                assert!(bands[1].0 - bands[0].1 > (4.0 * scale).round() as usize);
+            }
+        }
     }
 
     #[test]
