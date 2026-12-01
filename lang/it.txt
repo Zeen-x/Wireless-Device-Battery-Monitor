@@ -135,6 +135,7 @@ Sep = set
 Show as notification-area icons (Windows arranges them) = Mostra come icone dell'area di notifica (le dispone Windows)
 Show connection icons = Mostra le icone di connessione
 Show CPU, GPU and RAM = Mostra CPU, GPU e RAM
+Show upload and download speed = Mostra la velocità di caricamento e download
 Separate the connections again = Separa di nuovo le connessioni
 Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu, which brings back their battery history from before the join. = Unire "{a}" e "{b}" come un solo dispositivo?\n\nLa cronologia della batteria e le impostazioni vengono unite sotto "{b}". Le due connessioni mostreranno un solo dispositivo. Potrai separarle di nuovo dal menu del dispositivo, ripristinando la cronologia della batteria precedente all'unione.
 These are different kinds of device. Join them only if they are two connections of one device. = Sono tipi di dispositivo diversi. Uniscili solo se sono due connessioni di un unico dispositivo.

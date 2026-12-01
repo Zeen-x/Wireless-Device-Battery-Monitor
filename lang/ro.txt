@@ -340,6 +340,7 @@ CPU = CPU
 GPU = GPU
 RAM = RAM
 Show CPU, GPU and RAM = Afișează CPU, GPU și RAM
+Show upload and download speed = Afișează viteza de încărcare și descărcare
 Used: {size} = Utilizată: {size}
 Available: {size} = Disponibilă: {size}
 Total: {size} = Totală: {size}

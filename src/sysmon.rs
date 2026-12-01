@@ -13,8 +13,11 @@
 //! which draws them in a widget of their own: they are never battery devices.
 #![cfg(windows)]
 
+pub mod network;
+use network::{NetworkRate, NetworkSampler};
+
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Wdk::Graphics::Direct3D::{
@@ -41,7 +44,9 @@ pub const HOT_C: i32 = 80;
 
 /// The window the readings go to and the message they arrive as (set once at start-up).
 static TARGET: Mutex<Option<(WindowTarget, u32)>> = Mutex::new(None);
-static ENABLED: AtomicBool = AtomicBool::new(false);
+const SYSTEM: u8 = 1;
+const NETWORK: u8 = 2;
+static ENABLED: AtomicU8 = AtomicU8::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Remembers where the readings go. Call once, before `set_enabled(true)`.
@@ -58,9 +63,10 @@ pub struct Sensor {
 }
 
 /// Starts or stops the sensor thread.
-pub fn set_enabled(on: bool) {
-    ENABLED.store(on, Ordering::SeqCst);
-    if on
+pub fn set_enabled(system: bool, network: bool) {
+    let flags = u8::from(system) * SYSTEM | u8::from(network) * NETWORK;
+    ENABLED.store(flags, Ordering::SeqCst);
+    if flags != 0
         && let Some((target, msg)) = *TARGET.lock().unwrap()
         && !RUNNING.swap(true, Ordering::SeqCst)
     {
@@ -73,35 +79,62 @@ fn read_loop(target: WindowTarget, msg: u32) {
     let mut cpu_prev: Option<(u64, u64)> = None;
     let mut gpu = Gpu::default();
     // The loads are counted between two reads: the first one now, so the first readings have all three.
-    cpu_load(&mut cpu_prev);
-    gpu.sample();
+    let mut network = NetworkSampler::default();
+    let flags = ENABLED.load(Ordering::SeqCst);
+    if flags & SYSTEM != 0 {
+        cpu_load(&mut cpu_prev);
+        gpu.sample();
+    }
+    if flags & NETWORK != 0 { network.sample(); }
     loop {
-        if !ENABLED.load(Ordering::SeqCst) {
+        if ENABLED.load(Ordering::SeqCst) == 0 {
             RUNNING.store(false, Ordering::SeqCst);
             // Turned on again while we were leaving: whoever claims RUNNING keeps going.
-            if ENABLED.load(Ordering::SeqCst) && !RUNNING.swap(true, Ordering::SeqCst) {
+            if ENABLED.load(Ordering::SeqCst) != 0 && !RUNNING.swap(true, Ordering::SeqCst) {
                 continue;
             }
             return;
         }
         std::thread::sleep(Duration::from_millis(INTERVAL_MS));
 
-        let mut items: Vec<Sensor> = Vec::with_capacity(3);
-        let plain = |status| Sensor { status, memory: None };
-
-        if let Some(percent) = cpu_load(&mut cpu_prev) {
-            items.push(plain(sensor("cpu", "CPU", DeviceKind::Cpu, percent)));
-        }
-        if let Some((percent, used, total)) = memory_load() {
-            items.push(Sensor { status: sensor("ram", "RAM", DeviceKind::Memory, percent), memory: Some((used, total)) });
-        }
-
-        if let Some(percent) = gpu.sample() {
-            items.push(plain(sensor("gpu", "GPU", DeviceKind::Gpu, percent)));
-        }
-
-        target.post(msg, items);
+        let flags = ENABLED.load(Ordering::SeqCst);
+        let sensors = if flags & SYSTEM != 0 {
+            system_sensors(&mut cpu_prev, &mut gpu)
+        } else {
+            cpu_prev = None;
+            gpu = Gpu::default();
+            Vec::new()
+        };
+        let speed = if flags & NETWORK != 0 {
+            network.sample()
+        } else {
+            network = NetworkSampler::default();
+            None
+        };
+        target.post(msg, Readings { sensors, speed });
     }
+}
+
+pub struct Readings {
+    pub sensors: Vec<Sensor>,
+    pub speed: Option<NetworkRate>,
+}
+
+fn system_sensors(cpu_prev: &mut Option<(u64, u64)>, gpu: &mut Gpu) -> Vec<Sensor> {
+    let mut items: Vec<Sensor> = Vec::with_capacity(3);
+    let plain = |status| Sensor { status, memory: None };
+
+    if let Some(percent) = cpu_load(cpu_prev) {
+        items.push(plain(sensor("cpu", "CPU", DeviceKind::Cpu, percent)));
+    }
+    if let Some((percent, used, total)) = memory_load() {
+        items.push(Sensor { status: sensor("ram", "RAM", DeviceKind::Memory, percent), memory: Some((used, total)) });
+    }
+
+    if let Some(percent) = gpu.sample() {
+        items.push(plain(sensor("gpu", "GPU", DeviceKind::Gpu, percent)));
+    }
+    items
 }
 
 fn sensor(key: &str, name: &str, kind: DeviceKind, percent: i32) -> DeviceStatus {

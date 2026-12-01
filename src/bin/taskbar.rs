@@ -20,7 +20,8 @@ use batteryhub::device::Missing;
 use batteryhub::i18n::{n_, tr, trf};
 use batteryhub::settings;
 use batteryhub::stats::fmt_hours;
-use batteryhub::sysmon::Sensor;
+use batteryhub::sysmon::{Readings, Sensor};
+use batteryhub::sysmon::network::{NetworkRate, format_rate};
 use batteryhub::ui::{self, rgb, split};
 use batteryhub::{DeviceKind, DeviceStatus};
 use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -316,6 +317,8 @@ const ID_VERSIONS: usize = 11;
 const ID_DASHBOARD: usize = 12;
 const ID_COMPACT: usize = 13;
 const ID_SYSTEM_STATS: usize = 14;
+const ID_NETWORK_SPEED: usize = 220;
+const NETWORK_KEY: &str = "sys:network-speed";
 const _: () = assert!(ID_INTERVAL_BASE > ID_ON_CHANGE && ID_INTERVAL_BASE + INTERVALS.len() <= ID_MONITOR_ALL, "menu ids overlap");
 /// "Show widget on": all monitors, main monitor only, or ID_MONITOR_FIRST + i for one other monitor.
 const ID_MONITOR_ALL: usize = 40;
@@ -685,6 +688,8 @@ struct App {
     hide_empty: bool,
     /// "Show CPU, GPU and RAM" on the main widget (default off): a widget of their own.
     sys_enabled: bool,
+    network_enabled: bool,
+    network_rate: Option<NetworkRate>,
     /// The latest reading of each sensor (CPU, GPU, RAM), and the loads of the last minutes.
     sensors: Vec<Sensor>,
     sensor_log: HashMap<String, VecDeque<u8>>,
@@ -831,6 +836,7 @@ struct Look {
     charge_anim: bool,
     /// "Show CPU, GPU and RAM".
     sensors: bool,
+    network: bool,
     /// "Colour by level".
     level_colors: bool,
     /// Devices and sensors with "Show on the taskbar" turned off.
@@ -838,15 +844,15 @@ struct Look {
 }
 
 /// The registry names of a look's switches.
-const LOOK_VALUES: [&str; 7] = ["WidgetStyle", "CompactWidget", "WidgetBackground", "ConnectionIcons", "ChargingAnimation", "SystemStats", "LevelColors"];
+const LOOK_VALUES: [&str; 8] = ["WidgetStyle", "CompactWidget", "WidgetBackground", "ConnectionIcons", "ChargingAnimation", "SystemStats", "LevelColors", "NetworkSpeed"];
 
 impl Look {
-    fn switches(&self) -> [bool; 7] {
-        [self.ring, self.compact, self.background, self.badges, self.charge_anim, self.sensors, self.level_colors]
+    fn switches(&self) -> [bool; 8] {
+        [self.ring, self.compact, self.background, self.badges, self.charge_anim, self.sensors, self.level_colors, self.network]
     }
 
-    fn from_switches([ring, compact, background, badges, charge_anim, sensors, level_colors]: [bool; 7], hidden: HashSet<String>) -> Look {
-        Look { ring, compact, background, badges, charge_anim, sensors, level_colors, hidden }
+    fn from_switches([ring, compact, background, badges, charge_anim, sensors, level_colors, network]: [bool; 8], hidden: HashSet<String>) -> Look {
+        Look { ring, compact, background, badges, charge_anim, sensors, level_colors, network, hidden }
     }
 }
 
@@ -1612,6 +1618,20 @@ fn overlay_mask(base: &Mask, top: &Mask, x: i32, y: i32) -> Mask {
     Mask { w: base.w, h: base.h, a }
 }
 
+/// Two stable-width rows keep the neighbouring widgets still when a rate changes unit.
+fn network_mask(rate: Option<NetworkRate>, font: HFONT, light: bool, gap: i32) -> Mask {
+    let row = |arrow: &str, value: Option<u64>| {
+        let label = value.map(format_rate).unwrap_or_else(|| "—".into());
+        mask(&format!("{arrow} {label}"), font, light)
+    };
+    let up = row("↑", rate.map(|r| r.upload));
+    let down = row("↓", rate.map(|r| r.download));
+    let w = mask("↓ 999 MB/s", font, light).w.max(up.w).max(down.w);
+    let h = up.h + down.h + gap;
+    let blank = Mask { w, h, a: vec![0; (w * h) as usize] };
+    overlay_mask(&overlay_mask(&blank, &up, 0, 0), &down, 0, up.h + gap)
+}
+
 /// The icon after the level: one grey glyph, no text, no plate or background.
 fn badge_piece(dev: Option<usize>, via: &str, name: &str, vid: Option<u16>, icon_font: HFONT, light: bool, alpha: u32, gap_after: i32) -> Option<Piece> {
     let (glyph, bolt) = connection_badge(via, name, vid)?;
@@ -2272,7 +2292,10 @@ impl App {
     /// Renders the sensors' widgets, each for its own taskbar and in that taskbar's look.
     fn paint_sensors(&mut self) {
         for (bar, strip) in self.sensor_strips.clone() {
-            let want = self.sensor_list(bar).into_iter().map(|d| (d.key.clone(), Some(d))).collect();
+            let mut want: Vec<_> = self.sensor_list(bar).into_iter().map(|d| (d.key.clone(), Some(d))).collect();
+            if self.look_for_bar(bar).network {
+                want.push((NETWORK_KEY.into(), None));
+            }
             let key = strip.0 as isize;
             let mut v = self.views.remove(&key).unwrap_or_default();
             let before = v.size;
@@ -2316,10 +2339,17 @@ impl App {
 
     /// Reads the sensors while some widget shows them.
     fn sync_sensor_thread(&mut self) {
-        let on = !self.icons_mode
-            && (self.sys_enabled || self.mirrors.iter().chain(self.parked.iter()).any(|m| self.look_for_bar(m.0).sensors));
-        batteryhub::sysmon::set_enabled(on);
-        if !on {
+        let (mut system, mut network) = (self.sys_enabled, self.network_enabled);
+        for (bar, _) in self.mirrors.iter().chain(&self.parked) {
+            let look = self.look_for_bar(*bar);
+            system |= look.sensors;
+            network |= look.network;
+        }
+        batteryhub::sysmon::set_enabled(!self.icons_mode && system, !self.icons_mode && network);
+        if !network || self.icons_mode {
+            self.network_rate = None;
+        }
+        if !system || self.icons_mode {
             self.sensors.clear();
             self.sensor_log.clear();
         }
@@ -2338,7 +2368,8 @@ impl App {
             bars.extend(self.mirrors.iter().map(|m| m.0));
             // One turned off stays until its sensors have popped out.
             bars.retain(|&b| {
-                self.look_for_bar(b).sensors || self.sensor_strips.iter().any(|m| m.0 == b && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
+                let look = self.look_for_bar(b);
+                look.sensors || look.network || self.sensor_strips.iter().any(|m| m.0 == b && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
             });
         }
         // On the main taskbar a child of it, like the devices' widget: it goes behind a game with
@@ -2598,7 +2629,11 @@ impl App {
         let mut pieces: Vec<Piece> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let Some(d) = &it.dev else {
-                if it.key == REFRESH_KEY {
+                if it.key == NETWORK_KEY {
+                    let mut piece = Piece::new(Some(i), network_mask(self.network_rate, text, light, px(1.0)), fg, 255, 0);
+                    piece.whole = true;
+                    pieces.push(piece);
+                } else if it.key == REFRESH_KEY {
                     // Refresh started from the menu: a small refresh glyph until it finishes.
                     pieces.push(Piece::new(Some(i), mask("\u{E72C}", bolt, light), fg, 170, 0));
                 } else {
@@ -2815,9 +2850,14 @@ impl App {
             }
             self.ring = true;
         }
-        let pieces = self.pieces(items, t.s, t.vertical);
+        let mut pieces = self.pieces(items, t.s, t.vertical);
         if t.vertical {
             let w = t.extent.clamp((32.0 * t.s).round() as i32, (160.0 * t.s).round() as i32);
+            for p in &mut pieces {
+                if p.dev.is_some_and(|i| items[i].key == NETWORK_KEY) && p.m.w > w - 2 {
+                    p.m = scale_mask(&p.m, (w - 2) as f32 / p.m.w as f32);
+                }
+            }
             self.render_column(v, &pieces, items, w, t.s, drag_here);
         } else {
             self.render_row(v, &pieces, items, t.extent, t.s, t.shift_y, drag_here, self.row_padding(strip));
@@ -2988,7 +3028,7 @@ impl App {
                 }
             }
         }
-        if let Some(last) = v.hits.last_mut() {
+        if items.last().is_none_or(|it| it.key != NETWORK_KEY) && let Some(last) = v.hits.last_mut() {
             last.1 = w;
         }
         self.charge_light(&mut cv, items, &ranges, &moves, false);
@@ -3170,7 +3210,7 @@ impl App {
         if let Some(first) = hits.first_mut() {
             first.0 = 0;
         }
-        if let Some(last) = hits.last_mut() {
+        if items.last().is_none_or(|it| it.key != NETWORK_KEY) && let Some(last) = hits.last_mut() {
             last.1 = h;
         }
         let mut cv = Canvas { w, h, px: vec![0x0100_0000; (w * h) as usize] };
@@ -3235,7 +3275,7 @@ impl App {
     }
 
     fn main_look(&self) -> Look {
-        Look::from_switches([self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors], self.hidden.clone())
+        Look::from_switches([self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors, self.network_enabled], self.hidden.clone())
     }
 
     /// Whether the widgets of `bar` keep settings of their own.
@@ -3296,7 +3336,7 @@ impl App {
                 if let Some(device) = device {
                     settings::set_hidden(SETTINGS_KEY, device, look.hidden.contains(device));
                 }
-                [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors] = look.switches();
+                [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors, self.network_enabled] = look.switches();
                 self.hidden = look.hidden;
             }
         }
@@ -3323,9 +3363,9 @@ impl App {
     /// Draws with the look of one widget, the main one's put back afterwards.
     fn with_look(&mut self, look: &Look, draw: impl FnOnce(&mut App)) {
         let main = self.main_look().switches();
-        [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors] = look.switches();
+        [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors, self.network_enabled] = look.switches();
         draw(self);
-        [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors] = main;
+        [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors, self.network_enabled] = main;
     }
 
     /// `strip` is a sensors' widget.
@@ -6887,12 +6927,16 @@ fn first_unasked_pair(keys: &[String], asked: impl Fn(&str, &str) -> bool) -> Op
 impl App {
     /// The sensors' readings arrived (sysmon.rs): their widgets and an open sensor card are
     /// drawn again.
-    fn on_sys_result(&mut self, mut fresh: Vec<Sensor>) {
-        let looks_on = self.sys_enabled || self.mirrors.iter().chain(self.parked.iter()).any(|m| self.look_for_bar(m.0).sensors);
+    fn on_sys_result(&mut self, Readings { sensors: mut fresh, speed }: Readings) {
+        let looks_on = self.sys_enabled || self.network_enabled || self.mirrors.iter().chain(&self.parked).any(|m| {
+            let look = self.look_for_bar(m.0);
+            look.sensors || look.network
+        });
         if !looks_on {
             return;
         }
-        let first = self.sensors.is_empty();
+        self.network_rate = speed;
+        let first = self.sensors.is_empty() && !fresh.is_empty();
         for s in fresh.iter_mut() {
             if let Some(name) = self.names.get(&s.status.key) {
                 s.status.name = name.clone();
@@ -6949,6 +6993,7 @@ impl App {
         self.connection_icons = batteryhub::util::reg_get_dword(SETTINGS_KEY, "ConnectionIcons").unwrap_or(0) != 0;
         settings::ORDER_LOCKED.store(self.lock_order, std::sync::atomic::Ordering::Relaxed);
         self.hide_empty = batteryhub::util::reg_get_dword(SETTINGS_KEY, "HideWhenEmpty").unwrap_or(0) != 0;
+        self.network_enabled = batteryhub::util::reg_get_dword(SETTINGS_KEY, "NetworkSpeed").unwrap_or(0) != 0;
         self.sys_enabled = batteryhub::util::reg_get_dword(SETTINGS_KEY, "SystemStats").unwrap_or(0) != 0;
         self.offset_y = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TaskbarOffsetY").unwrap_or(0) as i32;
         self.background = batteryhub::util::reg_get_dword(SETTINGS_KEY, "WidgetBackground").unwrap_or(0) != 0;
@@ -7879,6 +7924,8 @@ unsafe fn show_menu(from: Option<HWND>) {
                 let sys = look.sensors;
                 let _ = AppendMenuW(widget, MF_STRING | check(sys), ID_SYSTEM_STATS, &windows::core::HSTRING::from(tr("Show CPU, GPU and RAM")));
                 icons.set(widget, ID_SYSTEM_STATS as u32, false, ui::glyph::CHIP);
+                let _ = AppendMenuW(widget, MF_STRING | check(look.network), ID_NETWORK_SPEED, &windows::core::HSTRING::from(tr("Show upload and download speed")));
+                icons.set(widget, ID_NETWORK_SPEED as u32, false, ui::glyph::WIFI);
                 if let Ok(sub) = CreatePopupMenu() {
                     let mut checked = ID_POSITION_CUSTOM;
                     for (i, px) in POSITION_OFFSETS.iter().enumerate() {
@@ -8278,6 +8325,9 @@ unsafe fn show_menu(from: Option<HWND>) {
                 }
                 ID_BACKGROUND => {
                     with_app(|a| a.set_look(target, None, |l| l.background = !l.background));
+                }
+                ID_NETWORK_SPEED => {
+                    with_app(|a| a.set_look(target, None, |l| l.network = !l.network));
                 }
                 ID_SYSTEM_STATS => {
                     with_app(|a| a.set_look(target, None, |l| l.sensors = !l.sensors));
@@ -9642,7 +9692,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_DESTROY => {
                 batteryhub::window_results::close(hwnd);
-                batteryhub::sysmon::set_enabled(false);
+                batteryhub::sysmon::set_enabled(false, false);
                 with_app(|a| {
                     a.stop_alerts();
                     a.save_history_now();
@@ -9970,10 +10020,10 @@ mod tests {
     #[test]
     fn a_look_keeps_its_switches_in_order() {
         let look = Look { compact: true, sensors: true, ..Default::default() };
-        assert_eq!(look.switches(), [false, true, false, false, false, true, false]);
+        assert_eq!(look.switches(), [false, true, false, false, false, true, false, false]);
         assert_eq!(Look::from_switches(look.switches(), HashSet::new()), look);
-        let look = Look { level_colors: true, ..Default::default() };
-        assert_eq!(look.switches(), [false, false, false, false, false, false, true]);
+        let look = Look { level_colors: true, network: true, ..Default::default() };
+        assert_eq!(look.switches(), [false, false, false, false, false, false, true, true]);
         assert_eq!(Look::from_switches(look.switches(), HashSet::new()), look);
     }
 
