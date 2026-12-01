@@ -367,6 +367,7 @@ pub mod glyph {
     pub const SETTINGS: char = '\u{E713}';
     pub const MONITOR: char = '\u{E7F4}';
     pub const POWER: char = '\u{E7E8}';
+    pub const UPLOAD: char = '\u{E898}';
     pub const DOWNLOAD: char = '\u{E896}';
     pub const MAIL: char = '\u{E715}';
     pub const EXIT: char = '\u{E8BB}';

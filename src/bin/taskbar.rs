@@ -318,7 +318,8 @@ const ID_DASHBOARD: usize = 12;
 const ID_COMPACT: usize = 13;
 const ID_SYSTEM_STATS: usize = 14;
 const ID_NETWORK_SPEED: usize = 220;
-const NETWORK_KEY: &str = "sys:network-speed";
+const UPLOAD_KEY: &str = "sys:upload-speed";
+const DOWNLOAD_KEY: &str = "sys:download-speed";
 const _: () = assert!(ID_INTERVAL_BASE > ID_ON_CHANGE && ID_INTERVAL_BASE + INTERVALS.len() <= ID_MONITOR_ALL, "menu ids overlap");
 /// "Show widget on": all monitors, main monitor only, or ID_MONITOR_FIRST + i for one other monitor.
 const ID_MONITOR_ALL: usize = 40;
@@ -1618,18 +1619,13 @@ fn overlay_mask(base: &Mask, top: &Mask, x: i32, y: i32) -> Mask {
     Mask { w: base.w, h: base.h, a }
 }
 
-/// Two stable-width rows keep the neighbouring widgets still when a rate changes unit.
-fn network_mask(rate: Option<NetworkRate>, font: HFONT, light: bool, gap: i32) -> Mask {
-    let row = |arrow: &str, value: Option<u64>| {
-        let label = value.map(format_rate).unwrap_or_else(|| "—".into());
-        mask(&format!("{arrow} {label}"), font, light)
-    };
-    let up = row("↑", rate.map(|r| r.upload));
-    let down = row("↓", rate.map(|r| r.download));
-    let w = mask("↓ 999 MB/s", font, light).w.max(up.w).max(down.w);
-    let h = up.h + down.h + gap;
-    let blank = Mask { w, h, a: vec![0; (w * h) as usize] };
-    overlay_mask(&overlay_mask(&blank, &up, 0, 0), &down, 0, up.h + gap)
+/// Reserve room for the unit so changing speeds do not move the surrounding items.
+fn network_value(value: Option<u64>, font: HFONT, light: bool) -> Mask {
+    let label = value.map(format_rate).unwrap_or_else(|| "—".into());
+    let text = mask(&label, font, light);
+    let w = mask("999 MB/s", font, light).w.max(text.w);
+    let blank = Mask { w, h: text.h, a: vec![0; (w * text.h) as usize] };
+    overlay_mask(&blank, &text, (w - text.w) / 2, 0)
 }
 
 /// The icon after the level: one grey glyph, no text, no plate or background.
@@ -2294,7 +2290,8 @@ impl App {
         for (bar, strip) in self.sensor_strips.clone() {
             let mut want: Vec<_> = self.sensor_list(bar).into_iter().map(|d| (d.key.clone(), Some(d))).collect();
             if self.look_for_bar(bar).network {
-                want.push((NETWORK_KEY.into(), None));
+                want.push((UPLOAD_KEY.into(), None));
+                want.push((DOWNLOAD_KEY.into(), None));
             }
             let key = strip.0 as isize;
             let mut v = self.views.remove(&key).unwrap_or_default();
@@ -2629,10 +2626,14 @@ impl App {
         let mut pieces: Vec<Piece> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let Some(d) = &it.dev else {
-                if it.key == NETWORK_KEY {
-                    let mut piece = Piece::new(Some(i), network_mask(self.network_rate, text, light, px(1.0)), fg, 255, 0);
-                    piece.whole = true;
-                    pieces.push(piece);
+                let network = match it.key.as_str() {
+                    UPLOAD_KEY => Some((ui::glyph::UPLOAD, self.network_rate.map(|r| r.upload))),
+                    DOWNLOAD_KEY => Some((ui::glyph::DOWNLOAD, self.network_rate.map(|r| r.download))),
+                    _ => None,
+                };
+                if let Some((glyph, rate)) = network {
+                    pieces.push(Piece::new(Some(i), mask(&glyph.to_string(), icons, light), fg, 255, px(4.0)));
+                    pieces.push(Piece::new(Some(i), network_value(rate, text, light), fg, 255, 0));
                 } else if it.key == REFRESH_KEY {
                     // Refresh started from the menu: a small refresh glyph until it finishes.
                     pieces.push(Piece::new(Some(i), mask("\u{E72C}", bolt, light), fg, 170, 0));
@@ -2854,7 +2855,7 @@ impl App {
         if t.vertical {
             let w = t.extent.clamp((32.0 * t.s).round() as i32, (160.0 * t.s).round() as i32);
             for p in &mut pieces {
-                if p.dev.is_some_and(|i| items[i].key == NETWORK_KEY) && p.m.w > w - 2 {
+                if p.dev.is_some_and(|i| matches!(items[i].key.as_str(), UPLOAD_KEY | DOWNLOAD_KEY)) && p.m.w > w - 2 {
                     p.m = scale_mask(&p.m, (w - 2) as f32 / p.m.w as f32);
                 }
             }
@@ -3028,7 +3029,7 @@ impl App {
                 }
             }
         }
-        if items.last().is_none_or(|it| it.key != NETWORK_KEY) && let Some(last) = v.hits.last_mut() {
+        if items.last().is_none_or(|it| !matches!(it.key.as_str(), UPLOAD_KEY | DOWNLOAD_KEY)) && let Some(last) = v.hits.last_mut() {
             last.1 = w;
         }
         self.charge_light(&mut cv, items, &ranges, &moves, false);
@@ -3210,7 +3211,7 @@ impl App {
         if let Some(first) = hits.first_mut() {
             first.0 = 0;
         }
-        if items.last().is_none_or(|it| it.key != NETWORK_KEY) && let Some(last) = hits.last_mut() {
+        if items.last().is_none_or(|it| !matches!(it.key.as_str(), UPLOAD_KEY | DOWNLOAD_KEY)) && let Some(last) = hits.last_mut() {
             last.1 = h;
         }
         let mut cv = Canvas { w, h, px: vec![0x0100_0000; (w * h) as usize] };
@@ -10299,6 +10300,21 @@ mod tests {
     fn pieces_of(app: &mut App, d: DeviceStatus) -> Vec<Piece> {
         let item = Item { key: d.key.clone(), dev: Some(d), vis: Some(0), f: 1.0, p: 1.0 };
         app.pieces(&[item], 1.0, false)
+    }
+
+    #[test]
+    fn network_directions_have_separate_icons_and_rates() {
+        let items = [UPLOAD_KEY, DOWNLOAD_KEY].map(|key| Item { key: key.into(), dev: None, vis: None, f: 1.0, p: 1.0 });
+        let mut app = App { network_rate: Some(NetworkRate { upload: 1200, download: 3_000_000 }), ..Default::default() };
+        let pieces = app.pieces(&items, 1.0, false);
+        assert_eq!(pieces.iter().map(|p| p.dev).collect::<Vec<_>>(), [Some(0), Some(0), Some(1), Some(1)]);
+        let (icons, _, text, _) = app.strip_fonts(1.0);
+        for (i, (glyph, rate)) in [(ui::glyph::UPLOAD, 1200), (ui::glyph::DOWNLOAD, 3_000_000)].into_iter().enumerate() {
+            assert_eq!(pieces[2 * i].m.a, mask(&glyph.to_string(), icons, app.light).a);
+            assert_eq!(pieces[2 * i + 1].m.a, network_value(Some(rate), text, app.light).a);
+        }
+        assert_ne!(pieces[0].m.a, pieces[2].m.a);
+        assert_eq!(pieces[1].m.w, pieces[3].m.w);
     }
 
     #[test]
